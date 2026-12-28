@@ -111,7 +111,7 @@ export default {
 
       if (request.method === "GET" && url.pathname === "/api/studio/tracks") {
         assertStudioReadOrigin(request);
-        return withStudioCors(request, await listTracks(env));
+        return withStudioCors(request, await listTracksView(env, url));
       }
 
       const studioTrackMatch = url.pathname.match(/^\/api\/studio\/tracks\/([a-z0-9][a-z0-9-]{0,119})$/);
@@ -121,6 +121,7 @@ export default {
       }
 
       if (request.method === "GET" && url.pathname === "/api/tracks") {
+        if (["inventory", "page"].includes(url.searchParams.get("view"))) return await listTracksView(env, url);
         return listTracks(env);
       }
 
@@ -232,6 +233,82 @@ async function listTracks(env) {
     totals,
   });
 }
+
+// Bounded private collection read (Dec 2026). No shared cache and no mutations.
+const TRACK_READ_PAGE_SIZE = 4;
+const TRACK_READ_SAFE_PATH = /^[a-z0-9][a-z0-9-]{0,119}(?:\/[a-z0-9][a-z0-9-]{0,119})*$/;
+function trackReadSafeSlug(value) {
+  return typeof value === "string" && value.length <= 512 && TRACK_READ_SAFE_PATH.test(value);
+}
+function trackReadManifestSlug(key) {
+  return key.slice(TRACKS_PREFIX.length, -(MANIFEST_NAME.length + 1));
+}
+function trackReadRevisionTuple(object) {
+  return [object.key, object.etag || null, object.size || 0, object.uploaded?.toISOString?.() || null,
+    object.httpMetadata?.contentType || null, object.customMetadata ? Object.entries(object.customMetadata).sort(([a],[b]) => a < b ? -1 : a > b ? 1 : 0) : null];
+}
+async function readTrackInventory(env) {
+  const bucket = env.MEDIA_BUCKET;
+  const [canonical, legacy, albumObjects, catalogProjection] = await Promise.all([
+    listAllObjects(bucket, TRACKS_PREFIX), listAllObjects(bucket, LEGACY_PREFIX),
+    listAllObjects(bucket, ALBUMS_PREFIX), build108ReadCatalogProjectionState(bucket),
+  ]);
+  const slugs = canonical.filter(object => object.key.endsWith("/" + MANIFEST_NAME))
+    .map(object => trackReadManifestSlug(object.key)).sort();
+  if (slugs.some(slug => !trackReadSafeSlug(slug)) || new Set(slugs).size !== slugs.length) {
+    throw new Error("INPUT_Inventaire canonique invalide: chemin de titre non pris en charge ou dupliqué.");
+  }
+  const albums = await buildCanonicalAlbumSummaries(albumObjects, bucket);
+  const albumTotals = albums.reduce((acc, album) => {
+    acc.total += 1;
+    acc[album.status] = (acc[album.status] || 0) + 1;
+    acc.trackRefs += album.trackIds.length;
+    return acc;
+  }, { total: 0, published: 0, draft: 0, archived: 0, trackRefs: 0 });
+  const legacyTracks = [...groupLegacyObjects(legacy).values()].map(group => legacySummary(group));
+  // Observe object identity, not contents. Include all listed assets (also legacy/Album)
+  // and public projection provenance to detect changes between the two inventory reads.
+  const identity = [...canonical, ...legacy, ...albumObjects].map(trackReadRevisionTuple);
+  identity.sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0);
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify([identity, catalogProjection])));
+  const revision = [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, "0")).join("");
+  return jsonResponse({ ok: true, slugs, legacyTracks, albums, albumTotals, catalogProjection, revision });
+}
+async function readTrackPage(env, url) {
+  const requestedSlugs = url.searchParams.getAll("slug");
+  const requested = new Set(requestedSlugs);
+  if (!requestedSlugs.length || requestedSlugs.length > TRACK_READ_PAGE_SIZE || requested.size !== requestedSlugs.length
+    || requestedSlugs.some(slug => !trackReadSafeSlug(slug))) {
+    throw new Error("INPUT_Page de titres invalide: fournir 1 à 4 chemins canoniques distincts.");
+  }
+  const bucket = env.MEDIA_BUCKET;
+  const objectsByKey = new Map();
+  for (const slug of requestedSlugs) {
+    const scoped = await listAllObjects(bucket, trackPrefix(slug));
+    for (const object of scoped) objectsByKey.set(object.key, object);
+  }
+  const objects = [...objectsByKey.values()];
+  objects.sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+  const context = createTrackCollectionReadContext(objects);
+  // A requested parent can contain historical nested manifests. Preserve its total
+  // assets/quality scope but do not return unrequested nested tracks.
+  const candidates = objects.filter(object => !object.key.endsWith("/" + MANIFEST_NAME)
+    || requested.has(trackReadManifestSlug(object.key)));
+  const base = await buildCanonicalTrackSummaries(candidates, bucket, context);
+  const tracks = await enrichTrackSummariesQuality(base, objects, bucket, context);
+  const returned = new Set(tracks.map(track => track.slug));
+  const skippedSlugs = requestedSlugs.filter(slug => !returned.has(slug));
+  const sequenceFallbackSlugs = tracks.filter(track => !Number.isFinite(Number(context.manifests.get(track.slug)?.sequence)))
+    .map(track => track.slug);
+  return jsonResponse({ ok: true, requestedSlugs, tracks, skippedSlugs, sequenceFallbackSlugs });
+}
+async function listTracksView(env, url) {
+  const view = url.searchParams.get("view");
+  if (view === "inventory") return readTrackInventory(env);
+  if (view === "page") return readTrackPage(env, url);
+  return listTracks(env);
+}
+// End bounded private collection read.
 
 async function getTrack(slug, env) {
   const manifest = await readManifest(env.MEDIA_BUCKET, slug);

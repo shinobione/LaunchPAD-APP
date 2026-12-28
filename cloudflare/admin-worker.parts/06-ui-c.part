@@ -9,7 +9,37 @@ function closeModal(id){$('#'+id).classList.remove('open')}
 function split(v){return String(v||'').split(',').map(function(x){return x.trim()}).filter(Boolean)}
 function formatDurationInput(value){var seconds=Number(value);if(!Number.isFinite(seconds)||seconds<0)return '';var minutes=Math.floor(seconds/60);var remainder=Math.round((seconds-minutes*60)*1000)/1000;var whole=Math.floor(remainder);var fraction=remainder-whole;return String(minutes).padStart(2,'0')+':'+String(whole).padStart(2,'0')+(fraction?fraction.toFixed(3).slice(1).replace(/0+$/,''):'')}
 function parseDurationInput(value){var clean=String(value||'').trim();if(!clean)return null;var match=clean.match(/^(\d+):([0-5]\d)(?:\.(\d{1,3}))?$/);if(!match)throw new Error('La durée doit utiliser le format mm:ss (ex. 03:57).');return Number(match[1])*60+Number(match[2])+Number('0.'+(match[3]||'0'))}
-function load(){return api('/api/tracks').then(function(data){state.tracks=data.tracks;state.legacyTracks=data.legacyTracks;render(data.totals)}) .catch(function(e){showNotice(e.message,true)})}
+// Bounded collection client. A failed page never replaces the last complete screen.
+var boundedTrackLoadVersion=0;
+function boundedTrackSameList(a,b){return Array.isArray(a)&&Array.isArray(b)&&a.length===b.length&&a.every(function(value,index){return value===b[index]})}
+function boundedTrackRequire(condition){if(!condition)throw new Error('Catalogue incomplet ou modifié pendant la lecture. Actualisez pour réessayer.')}
+async function boundedTrackLoad(version){
+  var inventory=await api('/api/tracks?view=inventory');
+  boundedTrackRequire(version===undefined||version===boundedTrackLoadVersion);
+  boundedTrackRequire(Array.isArray(inventory.slugs)&&new Set(inventory.slugs).size===inventory.slugs.length&&typeof inventory.revision==='string'&&inventory.revision.length===64&&Array.isArray(inventory.legacyTracks));
+  var tracks=[],fallback=new Set();
+  for(var offset=0;offset<inventory.slugs.length;offset+=4){
+    boundedTrackRequire(version===undefined||version===boundedTrackLoadVersion);
+    var slugs=inventory.slugs.slice(offset,offset+4);
+    var page=await api('/api/tracks?view=page&'+slugs.map(function(slug){return 'slug='+encodeURIComponent(slug)}).join('&'));
+    boundedTrackRequire(boundedTrackSameList(slugs,page.requestedSlugs)&&Array.isArray(page.tracks)&&Array.isArray(page.skippedSlugs)&&Array.isArray(page.sequenceFallbackSlugs));
+    if(page.skippedSlugs.length)throw new Error('Manifest(s) canonique(s) absent(s) ou invalide(s) : '+page.skippedSlugs.join(', ')+'. Catalogue précédent conservé.');
+    var returned=page.tracks.map(function(track){return track.slug});
+    boundedTrackRequire(returned.length===slugs.length&&new Set(returned).size===returned.length&&returned.every(function(slug){return slugs.includes(slug)})&&page.sequenceFallbackSlugs.every(function(slug){return returned.includes(slug)}));
+    tracks.push.apply(tracks,page.tracks);page.sequenceFallbackSlugs.forEach(function(slug){fallback.add(slug)});
+  }
+  boundedTrackRequire(version===undefined||version===boundedTrackLoadVersion);
+  var finalInventory=await api('/api/tracks?view=inventory');
+  boundedTrackRequire(finalInventory.revision===inventory.revision&&boundedTrackSameList(finalInventory.slugs,inventory.slugs));
+  // Reconstruct baseline globally computed sequence and Feature 11 display order.
+  tracks.sort(function(a,b){return String(b.updatedAt||'').localeCompare(String(a.updatedAt||''))||a.title.localeCompare(b.title)});
+  tracks.forEach(function(track,index){if(fallback.has(track.slug))track.sequence=index});
+  tracks=feature11SortTracks(tracks);
+  var totals=tracks.reduce(function(acc,track){acc.total++;acc[track.status]=(acc[track.status]||0)+1;if(!track.complete)acc.incomplete++;acc.bytes+=Number(track.totalBytes||0);return acc},{total:0,published:0,draft:0,archived:0,incomplete:0,bytes:0});
+  return {tracks:tracks,legacyTracks:inventory.legacyTracks,totals:totals};
+}
+function load(){var version=++boundedTrackLoadVersion;return boundedTrackLoad(version).then(function(data){if(version!==boundedTrackLoadVersion)return false;state.tracks=data.tracks;state.legacyTracks=data.legacyTracks;render(data.totals);return true}).catch(function(e){if(version===boundedTrackLoadVersion)showNotice(e.message,true);return false})}
+// End bounded collection client.
 function render(totals){$('#sTotal').textContent=totals.total;$('#sPublished').textContent=totals.published||0;$('#sDraft').textContent=totals.draft||0;$('#sIncomplete').textContent=totals.incomplete||0;$('#sStorage').textContent=formatBytes(totals.bytes);renderTracks()}
 function renderTracks(){var q=$('#search').value.trim().toLowerCase();var tracks=state.tracks.filter(function(t){return !q||[t.title,t.slug,t.album&&t.album.title,(t.genres||[]).join(' '),(t.moods||[]).join(' ')].join(' ').toLowerCase().includes(q)});$('#countLabel').textContent=tracks.length+(tracks.length>1?' morceaux':' morceau');var grid=$('#trackGrid');if(!tracks.length){grid.innerHTML='<div class="empty"><strong>Aucun titre trouvé</strong><span class="sub">Essaie une autre recherche dans le catalogue.</span></div>';return}grid.innerHTML=tracks.map(function(t){var cover=t.assets.cover&&t.assets.cover.present?'/api/media/'+encodeURIComponent(t.slug)+'/cover':'';var chips=['<span class="chip '+(t.status==='published'?'ok':'warn')+'">'+esc(t.status)+'</span>','<span class="chip">'+(t.complete?'fichiers complets':'incomplet')+'</span>','<span class="chip '+(t.assets.thumbnail&&t.assets.thumbnail.present?'ok':'warn')+'">'+(t.assets.thumbnail&&t.assets.thumbnail.present?'cover optimisée':'cover lourde')+'</span>'].concat((t.genres||[]).slice(0,3).map(function(x){return '<span class="chip">'+esc(x)+'</span>'})).join('');return '<article class="track">'+(cover?'<img class="cover" loading="lazy" src="'+cover+'" alt="">':'<div class="cover placeholder">NO COVER</div>')+'<div><h3>'+esc(t.title)+'</h3><div class="sub">'+esc((t.album&&t.album.title)||'Singles')+' · '+esc(t.year||'—')+'</div><div class="chips">'+chips+'</div><div class="sub">'+formatBytes(t.totalBytes)+'</div><div class="trackactions"><button class="btn small" data-edit="'+esc(t.slug)+'">Modifier</button><button class="btn small danger" data-delete="'+esc(t.slug)+'">Supprimer</button></div></div></article>'}).join('')}
 function renderLegacy(){var panel=$('#legacyPanel');panel.hidden=!state.legacyTracks.length;if(!state.legacyTracks.length)return;$('#legacyList').innerHTML=state.legacyTracks.map(function(t){return '<div class="legacyrow"><div><strong>'+esc(t.title)+'</strong><div class="sub">'+esc(t.slug)+' · '+formatBytes(t.totalBytes)+'</div></div><button class="btn small" data-legacy="'+esc(t.slug)+'">Ranger dans le catalogue</button></div>'}).join('')}
