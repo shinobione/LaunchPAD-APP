@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import vm from 'node:vm';
 import { buildBundles,loadWorker,makeFixture,TrackR2,trackKey,addObject,studioOrigin,token } from './fixtures/studio-tracks.mjs';
 
 const bundles=buildBundles();
@@ -59,8 +60,17 @@ for(const query of ['?view=inventory','?view=page&slug=fixture-track-0000']){
  }
 }
 for(const query of ['?view=page','?view=page&slug=../secret','?view=page&slug=fixture-track-0000&slug=fixture-track-0000','?view=page&slug=a&slug=b&slug=c&slug=d&slug=e']){
- const invalid=await read(secure,query);assert.equal(invalid.response.status,400);assert.equal(invalid.payload.ok,false);
+ for(const options of [{},{pathname:'/api/tracks',origin:null}]){
+  const invalid=await read(secure,query,options);assert.equal(invalid.response.status,400);assert.equal(invalid.payload.ok,false);
+ }
 }
+const adminFailure=await read(new TrackR2(common,{failList:true}),'?view=inventory',{pathname:'/api/tracks',origin:null});
+assert.equal(adminFailure.response.status,500);assert.equal(adminFailure.payload.ok,false);
+const adminDenied=await read(secure,'?view=inventory',{pathname:'/api/tracks',origin:null,jwt:null});
+assert.equal(adminDenied.response.status,403);assert.equal(adminDenied.payload.ok,false);
+const htmlResponse=await worker.request(new TrackR2(common),{pathname:'/',origin:null});
+assert.equal(htmlResponse.status,200);const blocks=[...(await htmlResponse.text()).matchAll(/<script>([\s\S]*?)<\/script>/g)];
+assert.equal(blocks.length,1);new vm.Script(blocks[0][1]);
 const bad=makeFixture({tracks:67,albums:7});bad.get(trackKey(0)).body='{broken';
 const skipped=await read(new TrackR2(bad),'?view=page&slug=fixture-track-0000');assert.deepEqual(skipped.payload.skippedSlugs,['fixture-track-0000']);assert.deepEqual(skipped.payload.tracks,[]);
 const nested=makeFixture({tracks:67,albums:7});addObject(nested,'tracks/fixture-track-0000/nested/manifest.json',{slug:'nested',title:'Nested',assets:{}});
@@ -81,7 +91,7 @@ for(const fault of ['page-failure','skip','duplicate','changed-inventory']){
   }
   return payload;
  }),prior,()=>renderCount++,message=>notice=message);
- assert.equal(await client.load(),false);assert.deepEqual(prior.tracks,[{slug:'prior'}]);assert.deepEqual(prior.legacyTracks,[{slug:'prior-legacy'}]);assert.equal(renderCount,0);assert.ok(notice);observations++;
+ assert.equal(await client.load(),false);assert.deepEqual(prior.tracks,[{slug:'prior'}]);assert.deepEqual(prior.legacyTracks,[{slug:'prior-legacy'}]);assert.equal(renderCount,0);assert.ok(notice);if(fault==='skip')assert.match(notice,/Manifest\(s\).*fixture-track-/);observations++;
 }
 const empty=new TrackR2(new Map());let emptyState={tracks:[{slug:'old'}]},emptyTotals;
 assert.equal(await buildClient(makeApi(empty),emptyState,v=>emptyTotals=v,()=>{}).load(),true);assert.equal(emptyState.tracks.length,0);assert.equal(emptyTotals.total,0);

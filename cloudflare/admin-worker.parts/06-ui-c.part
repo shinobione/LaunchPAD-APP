@@ -22,7 +22,8 @@ async function boundedTrackLoad(version){
     boundedTrackRequire(version===undefined||version===boundedTrackLoadVersion);
     var slugs=inventory.slugs.slice(offset,offset+4);
     var page=await api('/api/tracks?view=page&'+slugs.map(function(slug){return 'slug='+encodeURIComponent(slug)}).join('&'));
-    boundedTrackRequire(boundedTrackSameList(slugs,page.requestedSlugs)&&Array.isArray(page.tracks)&&Array.isArray(page.skippedSlugs)&&!page.skippedSlugs.length&&Array.isArray(page.sequenceFallbackSlugs));
+    boundedTrackRequire(boundedTrackSameList(slugs,page.requestedSlugs)&&Array.isArray(page.tracks)&&Array.isArray(page.skippedSlugs)&&Array.isArray(page.sequenceFallbackSlugs));
+    if(page.skippedSlugs.length)throw new Error('Manifest(s) canonique(s) absent(s) ou invalide(s) : '+page.skippedSlugs.join(', ')+'. Catalogue précédent conservé.');
     var returned=page.tracks.map(function(track){return track.slug});
     boundedTrackRequire(returned.length===slugs.length&&new Set(returned).size===returned.length&&returned.every(function(slug){return slugs.includes(slug)})&&page.sequenceFallbackSlugs.every(function(slug){return returned.includes(slug)}));
     tracks.push.apply(tracks,page.tracks);page.sequenceFallbackSlugs.forEach(function(slug){fallback.add(slug)});

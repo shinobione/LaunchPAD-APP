@@ -121,7 +121,8 @@ export default {
       }
 
       if (request.method === "GET" && url.pathname === "/api/tracks") {
-        return listTracksView(env, url);
+        if (["inventory", "page"].includes(url.searchParams.get("view"))) return await listTracksView(env, url);
+        return listTracks(env);
       }
 
       const mediaMatch = url.pathname.match(/^\/api\/media\/([a-z0-9][a-z0-9-]{0,119})\/(cover|thumbnail|audio|video|lyrics)$/);
