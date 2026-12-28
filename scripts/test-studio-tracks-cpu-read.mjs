@@ -161,10 +161,14 @@ assert.ok(source.includes('const { creationOperationId, ...manifest } = canonica
 assert.ok(source.indexOf('listTracksWithAlbums') < source.indexOf('listTracksWithCatalogGenerationIdentity'));
 assert.equal((source.match(/createTrackCollectionReadContext\(canonicalObjects\)/g) || []).length, 1);
 
-// Allow only the four audited function changes in the final generated artifact.
-// Everything else (auth, wrappers, details, writes, embedded UI) must be identical.
+// Allow the four September collection helpers plus the explicitly bounded Dec 2026 routes and UI client.
+// Everything else (auth, wrappers, details, writes, other embedded UI) must remain identical.
 function unchangedBundle(text) {
   return text
+    .replace('return withStudioCors(request, await listTracksView(env, url));', 'return withStudioCors(request, await listTracks(env));')
+    .replace('return listTracksView(env, url);', 'return listTracks(env);')
+    .replace(/\/\/ Bounded private collection read \(Dec 2026\)\.[\s\S]*?\/\/ End bounded private collection read\.\n\n/, '')
+    .replace(/\/\/ Bounded collection client\.[\s\S]*?\/\/ End bounded collection client\./, "function load(){return api('/api/tracks').then(function(data){state.tracks=data.tracks;state.legacyTracks=data.legacyTracks;render(data.totals)}) .catch(function(e){showNotice(e.message,true)})}")
     .replace(/\/\/ Collection-local evidence only:[\s\S]*?(?=async function buildCanonicalTrackSummaries)/, '')
     .replace(/async function listTracks\(env\) \{[\s\S]*?\n\}/, 'TRACK_LIST_BODY')
     .replace(/async function buildCanonicalTrackSummaries\([^\n]*\) \{[\s\S]*?\n\}/, 'TRACK_SUMMARIES_BODY')
