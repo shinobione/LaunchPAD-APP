@@ -138,6 +138,11 @@ export default {
         return saveThumbnail(thumbnailMatch[1], request, env, user);
       }
 
+      if (url.pathname === "/api/catalog/album-projection-repair") {
+        if (request.method === "GET") return await previewAlbumProjectionRepair(env);
+        if (request.method === "POST") return await commitAlbumProjectionRepair(request, env);
+      }
+
       if (request.method === "POST" && url.pathname === "/api/catalog/rebuild") {
         const index = await writeCatalogIndex(env.MEDIA_BUCKET);
         return jsonResponse({ ok: true, index });
@@ -309,6 +314,147 @@ async function listTracksView(env, url) {
   return listTracks(env);
 }
 // End bounded private collection read.
+
+// Guarded album-only projection repair. Never rebuild Track entries or write media/manifests.
+const ALBUM_REPAIR_CONFIRM = "REPAIR_ALBUMS";
+function albumRepairConflict(details) {
+  return jsonResponse({ ok: false, error: "Projection Album non modifiée.", details }, 409);
+}
+function albumRepairAssert(condition, details) {
+  if (!condition) throw new Error("INPUT_Projection Album: " + details);
+}
+async function albumRepairList(bucket, prefix) {
+  const objects = [], cursors = new Set(), keys = new Set();
+  let cursor;
+  for (let page = 0; page < MAX_LIST_PAGES; page++) {
+    const result = await bucket.list({ prefix, cursor, limit: 1000, include: ["httpMetadata", "customMetadata"] });
+    albumRepairAssert(Array.isArray(result.objects), "liste R2 invalide");
+    for (const object of result.objects) {
+      albumRepairAssert(typeof object.key === "string" && object.key.startsWith(prefix) && !keys.has(object.key), "liste R2 incohérente");
+      keys.add(object.key);
+      // For tracks we need only manifest identity; no media GET or lyrics inspection.
+      if (prefix !== TRACKS_PREFIX || object.key.endsWith("/" + MANIFEST_NAME)) objects.push(object);
+    }
+    if (!result.truncated) return objects;
+    albumRepairAssert(typeof result.cursor === "string" && result.cursor && !cursors.has(result.cursor), "pagination R2 incomplète");
+    cursors.add(result.cursor); cursor = result.cursor;
+  }
+  throw new Error("INPUT_Projection Album: limite de pagination dépassée");
+}
+function albumRepairSameIds(left, right) {
+  return left.size === right.size && [...left].every(id => right.has(id));
+}
+function albumRepairStableJson(value) {
+  if (Array.isArray(value)) return "[" + value.map(albumRepairStableJson).join(",") + "]";
+  if (value && typeof value === "object") return "{" + Object.keys(value).sort().map(key => JSON.stringify(key) + ":" + albumRepairStableJson(value[key])).join(",") + "}";
+  return JSON.stringify(value);
+}
+async function albumRepairRevision(trackObjects, albumObjects, indexEtag) {
+  const tuples = [...trackObjects, ...albumObjects].map(trackReadRevisionTuple);
+  tuples.sort((a,b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0);
+  const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify([tuples,indexEtag])));
+  return [...new Uint8Array(bytes)].map(byte => byte.toString(16).padStart(2,"0")).join("");
+}
+async function readAlbumProjectionRepairPlan(bucket) {
+  const [trackObjects, albumObjects, object] = await Promise.all([
+    albumRepairList(bucket, TRACKS_PREFIX), albumRepairList(bucket, ALBUMS_PREFIX), bucket.get(CATALOG_INDEX_KEY),
+  ]);
+  albumRepairAssert(object && typeof object.etag === "string" && object.etag && Number.isFinite(object.size) && object.size <= 5*1024*1024, "index existant illisible, trop volumineux ou sans ETag");
+  let index; try { index=JSON.parse(await object.text()); } catch { throw new Error("INPUT_Projection Album: index JSON illisible"); }
+  albumRepairAssert(index?.schemaVersion === 1 && Array.isArray(index.tracks) && Array.isArray(index.albums)
+    && index.count === index.tracks.length && index.albumCount === index.albums.length, "schéma ou compteurs de l'index existant invalides");
+  const publishedIds = new Set();
+  const allTrackIds = new Set(), trackManifestEvidence=new Map();
+  for (const manifestObject of trackObjects) {
+    const slug = trackReadManifestSlug(manifestObject.key);
+    const meta = manifestObject.customMetadata || {};
+    albumRepairAssert(trackReadSafeSlug(slug) && !allTrackIds.has(slug) && meta.kind === "manifest" && meta.slug === slug
+      && STATUS_VALUES.has(meta.status), "métadonnées d'état canonique absentes ou incohérentes pour " + slug);
+    allTrackIds.add(slug);trackManifestEvidence.set(slug,manifestObject);
+    if (meta.status === "published") publishedIds.add(slug);
+  }
+  const rawIds = new Set();
+  for (const track of index.tracks) {
+    albumRepairAssert(track && trackReadSafeSlug(track.slug) && !rawIds.has(track.slug) && track.status === "published"
+      && !Object.prototype.hasOwnProperty.call(track,"creationOperationId"), "titre public invalide ou dupliqué");
+    rawIds.add(track.slug);
+  }
+  albumRepairAssert(albumRepairSameIds(rawIds,publishedIds), "les titres publiés de l'index diffèrent des titres canoniques; reconstruction complète nécessaire");
+  const listedAlbums = albumObjects.filter(item => item.key.endsWith("/" + ALBUM_MANIFEST_NAME));
+  const albumManifestIds = new Set(), albumStatuses = new Map();
+  for (const item of listedAlbums) {
+    const id = item.key.slice(ALBUMS_PREFIX.length, -(ALBUM_MANIFEST_NAME.length + 1));
+    const meta = item.customMetadata || {};
+    albumRepairAssert(id && slugify(id) === id && !albumManifestIds.has(id) && meta.kind === "album-manifest" && meta.albumId === id && STATUS_VALUES.has(meta.status), "identité ou statut Album canonique incohérent: " + id);
+    albumManifestIds.add(id); albumStatuses.set(id,meta.status);
+  }
+  const canonicalAlbums = await buildCanonicalAlbumSummaries(albumObjects, bucket);
+  albumRepairAssert(albumRepairSameIds(albumManifestIds,new Set(canonicalAlbums.map(album=>album.id))) && canonicalAlbums.every(album=>albumStatuses.get(album.id)===album.status), "un manifest Album est illisible, manquant ou incohérent avec son statut R2");
+  for (const album of canonicalAlbums.filter(album=>album.status==="published")) {
+    albumRepairAssert(album.title && album.trackIds.length && album.trackIds.every(id=>publishedIds.has(id))
+      && album.assetState?.cover?.present, "Album publié incomplet: " + album.id);
+  }
+  const albums = projectPublishedAlbumSummaries(canonicalAlbums,publishedIds);
+  const byId = new Map(albums.map(album=>[album.id,album]));
+  const previous = new Set();
+  for (const album of index.albums) {
+    albumRepairAssert(album && typeof album.id === "string" && !previous.has(album.id) && byId.has(album.id), "Album public existant absent de la projection canonique");
+    previous.add(album.id);
+    // This operation only restores missing Albums. It cannot change existing entries.
+    albumRepairAssert(albumRepairStableJson(album) === albumRepairStableJson(byId.get(album.id)), "Album public existant différent: " + album.id + "; reconstruction complète nécessaire");
+  }
+  albumRepairAssert(JSON.stringify(albums.filter(album=>previous.has(album.id)).map(album=>album.id)) === JSON.stringify(index.albums.map(album=>album.id)), "ordre des Albums existants différent; reconstruction complète nécessaire");
+  const addedCanonical = albums.filter(album=>!previous.has(album.id));
+  const added = addedCanonical.map(album=>({id:album.id,title:album.title,trackCount:album.trackIds.length}));
+  // Existing Track entries are never republished. Validate actual canonical JSON (not just
+  // metadata) for the bounded set of newly exposed Album members against listed ETags.
+  const addedTrackIds = [...new Set(addedCanonical.flatMap(album=>album.trackIds))];
+  albumRepairAssert(addedTrackIds.length<=8,"plus de huit nouveaux titres Album; reconstruction complète nécessaire");
+  for(const id of addedTrackIds){
+    const listed=trackManifestEvidence.get(id);
+    const member=await bucket.get(trackPrefix(id)+MANIFEST_NAME);
+    albumRepairAssert(member && listed && typeof listed.etag==="string" && listed.etag && member.etag===listed.etag,"manifest titre ajouté modifié ou absent: "+id);
+    let manifest;try{manifest=JSON.parse(await member.text());}catch{throw new Error("INPUT_Projection Album: manifest titre ajouté illisible: "+id);}
+    albumRepairAssert(manifest?.schemaVersion===1&&manifest.slug===id&&manifest.status==="published","titre ajouté non publié ou incohérent: "+id);
+  }
+  const revision = await albumRepairRevision(trackObjects,albumObjects,object.etag);
+  return { object,index,albums,added,revision,canonicalTrackCount:allTrackIds.size,canonicalAlbumCount:canonicalAlbums.length };
+}
+function albumRepairPublicReceipt(plan) {
+  return { ok:true, changed:plan.added.length>0, revision:plan.revision, trackCount:plan.index.count,
+    previousAlbumCount:plan.index.albumCount, albumCount:plan.albums.length, canonicalTrackCount:plan.canonicalTrackCount,
+    canonicalAlbumCount:plan.canonicalAlbumCount, addedAlbums:plan.added };
+}
+async function previewAlbumProjectionRepair(env) {
+  return jsonResponse(albumRepairPublicReceipt(await readAlbumProjectionRepairPlan(env.MEDIA_BUCKET)));
+}
+async function commitAlbumProjectionRepair(request,env) {
+  const body = await request.text();
+  albumRepairAssert(body.length<=4096,"requête trop volumineuse");
+  let input; try { input=JSON.parse(body); } catch { throw new Error("INPUT_Projection Album: JSON invalide"); }
+  albumRepairAssert(input?.confirm===ALBUM_REPAIR_CONFIRM && /^[0-9a-f]{64}$/.test(input.expectedRevision||""),"confirmation ou révision invalide");
+  const operationId=build108CatalogOperationId(input.operationId);
+  const bucket=env.MEDIA_BUCKET;
+  const plan=await readAlbumProjectionRepairPlan(bucket);
+  if (plan.revision!==input.expectedRevision) return albumRepairConflict("La projection ou les objets canoniques ont changé depuis l'aperçu. Recommencer l'aperçu.");
+  if (!plan.added.length) return jsonResponse({...albumRepairPublicReceipt(plan),persisted:false});
+  const [trackObjects,albumObjects]=await Promise.all([albumRepairList(bucket,TRACKS_PREFIX),albumRepairList(bucket,ALBUMS_PREFIX)]);
+  if(await albumRepairRevision(trackObjects,albumObjects,plan.object.etag)!==plan.revision) return albumRepairConflict("L'inventaire canonique a changé pendant la vérification.");
+  const index={...plan.index,generatedAt:new Date().toISOString(),albumCount:plan.albums.length,albums:plan.albums,generationId:operationId};
+  const value=JSON.stringify(index,null,2)+"\n";
+  // Conditional single atomic R2 object replacement. A stale ETag returns null; no write happened.
+  const saved=await bucket.put(CATALOG_INDEX_KEY,value,{onlyIf:{etagMatches:plan.object.etag},
+    httpMetadata:{contentType:"application/json; charset=utf-8",cacheControl:"public, max-age=60, stale-while-revalidate=300"},
+    customMetadata:{kind:"catalog-index",generatedAt:index.generatedAt,count:String(index.count),albumCount:String(index.albumCount),generationId:operationId}});
+  if(!saved) return albumRepairConflict("L'ETag de l'index a changé avant publication; aucun remplacement effectué.");
+  // Never retry or roll back blindly after a lost response: a later publication may have won.
+  const reread=await bucket.get(CATALOG_INDEX_KEY);
+  if(!reread || reread.etag!==saved.etag || await reread.text()!==value) {
+    return jsonResponse({ok:false,error:"Publication non vérifiée. Relire l'aperçu avant toute nouvelle action.",operationId},409);
+  }
+  return jsonResponse({...albumRepairPublicReceipt(plan),persisted:true,generationId:operationId,generatedAt:index.generatedAt});
+}
+// End guarded album-only projection repair.
 
 async function getTrack(slug, env) {
   const manifest = await readManifest(env.MEDIA_BUCKET, slug);

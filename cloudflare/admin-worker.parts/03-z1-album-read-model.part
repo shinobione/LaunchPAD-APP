@@ -138,6 +138,11 @@ async function getAlbumReadModel(albumId, env) {
 async function buildPublishedAlbumProjection(bucket, publishedTrackIds) {
   const objects = await listAllObjects(bucket, ALBUMS_PREFIX);
   const manifests = await buildCanonicalAlbumSummaries(objects, bucket);
+  return projectPublishedAlbumSummaries(manifests, publishedTrackIds);
+}
+
+// Shared exact public schema, also used by the guarded album-only repair.
+function projectPublishedAlbumSummaries(manifests, publishedTrackIds) {
   const allowedTrackIds = publishedTrackIds instanceof Set ? publishedTrackIds : new Set();
   return manifests
     .filter(album => album.status === "published")
