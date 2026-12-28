@@ -165,6 +165,11 @@ assert.equal((source.match(/createTrackCollectionReadContext\(canonicalObjects\)
 // Everything else (auth, wrappers, details, writes, other embedded UI) must remain identical.
 function unchangedBundle(text) {
   return text
+    .replace(/      if \(url.pathname === "\/api\/catalog\/album-projection-repair"\) \{[\s\S]*?\n      \}\n\n/, '')
+    .replace(/\/\/ Guarded album-only projection repair\.[\s\S]*?\/\/ End guarded album-only projection repair\.\n\n/, '')
+    .replace(/\n\/\/ Guarded album projection repair UI\.[\s\S]*?\/\/ End guarded album projection repair UI\.\n/, '')
+    .replace(/async function buildPublishedAlbumProjection\(bucket, publishedTrackIds\) \{[\s\S]*?\n\}/, 'ALBUM_PROJECTOR_BODY')
+    .replace(/\n\n\/\/ Shared exact public schema,[\s\S]*?function projectPublishedAlbumSummaries\([^\n]*\) \{[\s\S]*?\n\}/, '')
     .replace('return withStudioCors(request, await listTracksView(env, url));', 'return withStudioCors(request, await listTracks(env));')
     .replace('        if (["inventory", "page"].includes(url.searchParams.get("view"))) return await listTracksView(env, url);\n', '')
     .replace(/\/\/ Bounded private collection read \(Dec 2026\)\.[\s\S]*?\/\/ End bounded private collection read\.\n\n/, '')
